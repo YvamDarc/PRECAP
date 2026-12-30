@@ -54,14 +54,33 @@ def excel_bytes(sheets):
     return buf.getvalue()
 
 
-def chart(df,real='real',pred='pred',title='CA HT quotidien',lower=None,upper=None):
+def chart(df,real='real',pred='pred',title='CA HT quotidien',lower=None,upper=None,baseline=None,band_label='Bande indicative'):
     fig=go.Figure()
     if lower and upper and lower in df and upper in df:
-        fig.add_trace(go.Scatter(x=df.date,y=df[upper],mode='lines',line={'width':0},showlegend=False))
-        fig.add_trace(go.Scatter(x=df.date,y=df[lower],mode='lines',line={'width':0},fill='tonexty',fillcolor='rgba(8,127,140,.13)',name='Bande indicative'))
+        fig.add_trace(go.Scatter(x=df.date,y=df[upper],mode='lines',line={'width':0},showlegend=False,legendgroup='band',hoverinfo='skip'))
+        fig.add_trace(go.Scatter(x=df.date,y=df[lower],mode='lines',line={'width':0},fill='tonexty',fillcolor='rgba(8,127,140,.13)',name=band_label,legendgroup='band'))
     if real in df:
-        fig.add_trace(go.Scatter(x=df.date,y=df[real],name='Réel',line={'color':'#16324F'},connectgaps=False))
-    fig.add_trace(go.Scatter(x=df.date,y=df[pred],name='Prévision',line={'color':'#087F8C'},connectgaps=False))
-    fig.update_layout(title=title,template='plotly_white',height=400,hovermode='x unified',yaxis_title='CA HT (€)',legend={'orientation':'h'},margin={'l':20,'r':20,'t':55,'b':20})
+        fig.add_trace(go.Scatter(x=df.date,y=df[real],name='CA HT réel',line={'color':'#16324F'},connectgaps=False))
+    if pred in df:
+        fig.add_trace(go.Scatter(x=df.date,y=df[pred],name='CA HT prévu – XGBoost',line={'color':'#087F8C'},connectgaps=False))
+    if baseline and baseline in df:
+        fig.add_trace(go.Scatter(x=df.date,y=df[baseline],name='Référence simple',line={'color':'#A66620','dash':'dash'},connectgaps=False))
+    fig.update_layout(title=title,template='plotly_white',height=430,hovermode='x unified',xaxis_title='Date',yaxis_title='CA HT (€)',showlegend=True,legend={'orientation':'h','y':-0.25},margin={'l':20,'r':20,'t':55,'b':100})
     return fig
 
+
+def validation_chart(trials,axis,metric,objective):
+    ranked=trials.sort_values('score',kind='stable')
+    ordered=trials.sort_values(axis)
+    best=ranked.iloc[0]
+    unit='€' if metric in ('MAE','RMSE') else '%'
+    fig=go.Figure()
+    fig.add_trace(go.Scatter(x=ordered[axis],y=ordered.score,mode='lines+markers',
+        name=f'{metric} – validation croisée',line={'color':'#087F8C'},
+        hovertemplate=f'{axis}: %{{x}}<br>{metric}: %{{y:,.2f}} {unit}<extra></extra>'))
+    fig.add_trace(go.Scatter(x=[best[axis]],y=[best.score],mode='markers',
+        name='Meilleur score (minimum)',marker={'size':13,'color':'#E08732','symbol':'diamond'}))
+    fig.update_layout(title=f'Influence de {axis} – {objective}',xaxis_title=axis,
+        yaxis_title=f'{metric} ({unit})',showlegend=True,template='plotly_white',
+        legend={'orientation':'h','y':-0.25},height=430,margin={'l':20,'r':20,'t':55,'b':100})
+    return fig

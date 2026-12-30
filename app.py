@@ -15,9 +15,9 @@ import streamlit as st
 from data import Pennylane,select_lines,aggregate,records,frame,demo,merge_external,read_table,dates,number
 from modeling import CALENDAR,DEFAULT_PARAMS,history_depth,train_pipeline,forecast,score_tables,summaries,stamp
 from storage import new_project,dump_project,load_project,CloudStore
-from ui_helpers import import_external,excel_bytes,chart
+from ui_helpers import import_external,excel_bytes,chart,validation_chart
 
-st.set_page_config(page_title='Precap · Prévisions',page_icon=LOGO,layout='wide')
+st.set_page_config(page_title='Precap V2 · Prévisions',page_icon=LOGO,layout='wide')
 
 
 def secret(key,default=''):
@@ -149,7 +149,7 @@ def source_page():
         a,b,c=st.columns(3)
         a.metric('CA HT total',f'{daily.y.sum():,.2f} €'); b.metric('Jours',len(daily)); c.metric('Jours à zéro',int((daily.y==0).sum()))
         st.dataframe(selected[['account','account_label']].drop_duplicates().sort_values('account'),hide_index=True)
-        st.plotly_chart(chart(daily.rename(columns={'y':'pred'}),title='CA HT récupéré'),use_container_width=True)
+        st.plotly_chart(chart(daily,real='y',title='CA HT réel récupéré'),use_container_width=True)
         st.dataframe(pd.DataFrame(P['controls']),hide_index=True)
         st.download_button('Exporter les contrôles',excel_bytes({'Journalier':daily,'Comptes et mois':pd.DataFrame(P['controls'])}),'controle_ca.xlsx')
 
@@ -235,6 +235,7 @@ def train_page():
     if df.empty or df.date.min().date()!=start or df.date.max().date()!=end:
         st.info('Sélectionner des dates couvertes par la base.');return
     st.caption(f"{len(df)} jours · base {signature(df)[:12]} · {P['source']['mode']}")
+    st.caption('Pour associer les scores et bandes à un modèle de production, relancer cet entraînement après la validation avec les mêmes données et réglages.')
     ev=P['evaluations'].get('pending')
     same=ev and ev['signature']==signature(df) and params==ev['bundle']['params']
     if ev and not same: st.warning('Données, période ou réglages différents de la validation. Ses scores et bandes ne seront pas associés.')
@@ -251,6 +252,7 @@ def train_page():
             source_specs=[{k:v for k,v in src.items() if k not in ('data','raw_b64')} for src in P['sources']])
         P['models'][bundle['id']]=bundle
         P['active_model']=bundle['id'];P['params']=params
+        P['training_settings'].update(start=str(start),end=str(end))
         audit.trace('Version enregistrée',df,frame(bundle['training_data']),modele=bundle['id'])
         changed('Modèle enregistré : '+bundle['id'])
     if P['active_model']:
@@ -265,30 +267,47 @@ def validation_page():
     st.title('Validation chronologique')
     if st.button('Comprendre les réglages',type='tertiary'): explain(P['params'])
     daily=need_daily(); saved=P['training_settings']
-    with st.form('training'):
-        a,b=st.columns(2)
-        start=a.date_input('Apprendre depuis',pd.Timestamp(saved.get('start',daily.date.min())).date())
-        end=b.date_input('Apprendre jusqu’au',pd.Timestamp(saved.get('end',daily.date.max()-pd.Timedelta(days=60))).date())
-        a,b,c=st.columns(3)
-        initial=a.number_input('Historique initial (jours)',min_value=30,value=int(saved.get('initial',365)))
-        step=b.number_input('Pas entre simulations (jours)',min_value=1,value=int(saved.get('step',90)))
-        horizon=c.number_input('Horizon de chaque simulation (jours)',min_value=1,value=int(saved.get('horizon',30)))
-        gap=a.number_input('Délai avant le début évalué (jours)',min_value=0,value=int(saved.get('gap',0)))
-        holdout=b.number_input('Réserve finale indépendante (jours)',min_value=1,value=int(saved.get('holdout',90)))
-        window=c.selectbox('Fenêtre d’apprentissage',['Croissante','Glissante'],index=['Croissante','Glissante'].index(saved.get('window','Croissante')))
-        period=a.selectbox('Période des cumuls',['Mois','Semaine','Trimestre','Blocs de N jours'],index=['Mois','Semaine','Trimestre','Blocs de N jours'].index(saved.get('period','Mois')))
-        block=b.number_input('N jours par bloc',min_value=1,value=int(saved.get('block',7)))
-        objective=c.selectbox('Optimiser quelle lecture ?',['Journalier','Total de période','Cumul progressif'],index=['Journalier','Total de période','Cumul progressif'].index(saved.get('objective','Journalier')))
-        metric=a.selectbox('Critère à minimiser',['MAE','RMSE'],index=['MAE','RMSE'].index(saved.get('metric','MAE')))
-        budget=b.number_input('Nombre de configurations à tester',min_value=1,max_value=50,value=int(saved.get('budget',5)),help='1 = paramètres manuels ci-dessous. Sinon, ils sont comparés à une recherche aléatoire reproductible.')
-        with st.expander('Paramètres XGBoost manuels'):
-            params={}
-            for k,v in P['params'].items():
-                if isinstance(v,int): params[k]=st.number_input(k,min_value=1,value=v,key='param_'+k)
-                else: params[k]=st.number_input(k,min_value=0.001,max_value=1.0 if k in ('learning_rate','subsample','colsample_bytree') else 100.,value=float(v),key='param_'+k)
-        axis=st.selectbox('Courbe de validation',['Recherche automatique']+list(params))
-        grid_text=st.text_input('Valeurs pour la courbe (séparer par ;)',value='2;3;4;6')
-        go=st.form_submit_button('Lancer la validation croisée',type='primary')
+    st.subheader('1. Découpage chronologique')
+    a,b=st.columns(2)
+    start=a.date_input('Apprendre depuis',pd.Timestamp(saved.get('start',daily.date.min())).date())
+    end=b.date_input('Apprendre jusqu’au',pd.Timestamp(saved.get('end',daily.date.max())).date(),help='Dernier jour inclus, réserve finale comprise.')
+    a,b,c=st.columns(3)
+    initial=a.number_input('Historique initial (jours)',min_value=30,value=int(saved.get('initial',365)))
+    step=b.number_input('Pas entre simulations (jours)',min_value=1,value=int(saved.get('step',90)))
+    horizon=c.number_input('Horizon de chaque simulation (jours)',min_value=1,value=int(saved.get('horizon',30)))
+    holdout=a.number_input('Réserve finale indépendante (jours)',min_value=1,value=int(saved.get('holdout',90)))
+    window=b.selectbox('Fenêtre d’apprentissage',['Croissante','Glissante'],index=['Croissante','Glissante'].index(saved.get('window','Croissante')))
+    with st.expander('Options avancées · délai',expanded=bool(saved.get('gap',0))):
+        gap=st.number_input('Délai avant le début évalué (jours)',min_value=0,value=int(saved.get('gap',0)))
+    if start<=end:
+        st.caption(f'Réserve finale : {(pd.Timestamp(end)-pd.Timedelta(days=int(holdout)-1)).date():%d/%m/%Y} → {end:%d/%m/%Y}.')
+    st.subheader('2. Mesure des erreurs')
+    a,b,c=st.columns(3)
+    period=a.selectbox('Période des cumuls',['Mois','Semaine','Trimestre','Blocs de N jours'],index=['Mois','Semaine','Trimestre','Blocs de N jours'].index(saved.get('period','Mois')))
+    block=int(saved.get('block',7))
+    if period=='Blocs de N jours':
+        block=a.number_input('N jours par bloc',min_value=1,value=block)
+    objective=b.selectbox('Optimiser quelle lecture ?',['Journalier','Total de période','Cumul progressif'],index=['Journalier','Total de période','Cumul progressif'].index(saved.get('objective','Journalier')))
+    metric_options=['MAE','RMSE','MAPE','MdAPE','sMAPE']
+    metric=c.selectbox('Critère à minimiser',metric_options,index=metric_options.index(saved.get('metric','MAE')),help='MAE et RMSE : euros. MAPE, MdAPE et sMAPE : pourcentage.')
+    if metric in ('MAPE','MdAPE'):
+        st.info('Les observations avec CA réel nul sont exclues de ce pourcentage, quelle que soit la prévision. Si toutes sont nulles, le score est indéfini.')
+    st.subheader('3. Réglages du modèle')
+    params={}
+    with st.expander('Paramètres XGBoost manuels'):
+        for k,v in P['params'].items():
+            ceiling={'max_depth':16,'n_estimators':5000,'min_child_weight':5000,'reg_lambda':100}.get(k,1)
+            params[k]=st.number_input(k,min_value=1 if isinstance(v,int) else .001,max_value=int(ceiling) if isinstance(v,int) else float(ceiling),value=v,key='param_'+k+'_'+str(v))
+    compare=st.checkbox('Étudier l’influence d’un hyperparamètre',value=False)
+    axis='Manuel'; grid_text=''
+    if compare:
+        axis=st.selectbox('Hyperparamètre à étudier',list(params))
+        defaults={'n_estimators':'100;200;300','max_depth':'2;3;4;6','learning_rate':'0.025;0.05;0.1','subsample':'0.7;0.9;1','colsample_bytree':'0.7;0.9;1','min_child_weight':'1;3;6','reg_lambda':'1;2;5'}
+        grid_text=st.text_input('Valeurs pour la courbe (séparer par ;)',value=defaults[axis],key='grid_'+axis)
+        st.caption('Seules ces valeurs seront comparées ; tous les autres réglages restent identiques.')
+    else:
+        st.caption('Une seule configuration : les réglages manuels ci-dessus. Aucun tirage aléatoire.')
+    go=st.button('Lancer la validation croisée',type='primary')
     if go:
         if start>end or start<daily.date.min().date() or end>daily.date.max().date(): raise ValueError('Choisir une période incluse dans les données récupérées.')
         merged=merge_external(daily,P['sources'])
@@ -300,18 +319,17 @@ def validation_page():
         pbar=st.progress(0.,text='Recherche et validation chronologique…')
         with st.spinner('Calcul en cours…'):
             grid=None
-            if axis!='Recherche automatique':
+            if axis!='Manuel':
                 vals=list(dict.fromkeys(type(params[axis])(v.strip()) for v in grid_text.split(';')))
                 ceiling={'max_depth':16,'n_estimators':5000,'min_child_weight':5000,'reg_lambda':100}.get(axis,1)
-                if len(vals)>50 or any(not 0<x<=ceiling for x in vals): raise ValueError('Valeurs hors limites.')
+                if not 2<=len(vals)<=50 or any(not 0<x<=ceiling for x in vals): raise ValueError('Saisir 2 à 50 valeurs distinctes dans les limites autorisées.')
                 grid=[{**params,axis:v} for v in vals]
             audit.context(base=signature(df),operation='Validation')
             audit.trace('Bornage de validation',merged,df,base=signature(df),protocole=protocol)
-            bundle,cv,test,trials=train_pipeline(df,P['features'],exog,protocol,params,len(grid) if grid else int(budget),lambda x:pbar.progress(x),grid=grid,validate_only=True)
-        P['training_settings']={**protocol,'start':str(start),'end':str(end),'budget':int(budget)}
-        P['params']=bundle['params']
+            bundle,cv,test,trials=train_pipeline(df,P['features'],exog,protocol,params,len(grid) if grid else 1,lambda x:pbar.progress(x),grid=grid,validate_only=True)
+        P['training_settings']={**protocol,'start':str(start),'end':str(end)}
         P['evaluations']['pending']=dict(cv=records(cv),test=records(test),trials=records(trials),axis=axis,bundle=bundle,signature=signature(df))
-        changed('Validation terminée. Les réglages retenus sont proposés dans Entraînement.')
+        changed('Validation terminée. Aucun réglage de production n’a été modifié.')
     evaluation=P['evaluations'].get('pending') or P['evaluations'].get(P['active_model'])
     if evaluation:
         if evaluation.get('signature'):
@@ -321,24 +339,43 @@ def validation_page():
                 st.warning('Ces scores sont archivés : la période ou la base actuelle diffère. Relancer la validation pour les actualiser.')
         bundle=evaluation.get('bundle') or P['models'][P['active_model']]
         st.caption('Résultats sauvegardés · base '+evaluation.get('signature','ancienne version')[:12])
-        if evaluation.get('axis','Recherche automatique')!='Recherche automatique':
-            st.line_chart(pd.DataFrame(evaluation['trials']).set_index(evaluation['axis']).score.sort_index())
+        proto=bundle['protocol']
+        trials=pd.DataFrame(evaluation['trials']).sort_values('score',kind='stable')
+        unit='€' if proto['metric'] in ('MAE','RMSE') else '%'
+        st.caption(f"Score des configurations : {proto['metric']} ({unit}) · {proto['objective']} · minimum recherché.")
+        axis_saved=evaluation.get('axis','Manuel')
+        if axis_saved not in ('Manuel','Recherche automatique') and axis_saved in trials:
+            st.plotly_chart(validation_chart(trials,axis_saved,proto['metric'],proto['objective']),use_container_width=True)
+            best=trials.iloc[0]; worst=trials.iloc[-1]
+            st.success(f"Meilleure valeur testée : {axis_saved} = {best[axis_saved]:g} · {proto['metric']} = {best.score:,.2f} {unit}. Plus bas = meilleur.")
+            if worst.score>0:
+                st.caption(f'Écart par rapport au score le plus élevé : {(worst.score-best.score)/worst.score:.1%} de réduction de l’erreur.')
+            if best.score>0:
+                trials['Écart au meilleur (%)']=100*(trials.score-best.score)/best.score
+        st.write('Configuration évaluée / recommandée')
         st.json(bundle['params'],expanded=False)
-        choice=st.radio('Résultats à afficher',['Test final indépendant','Validation de sélection'],horizontal=True)
+        if evaluation is P['evaluations'].get('pending'):
+            if st.button('Appliquer ces réglages à Entraînement',disabled=P['params']==bundle['params'] or (evaluation.get('signature') and signature(saved_df)!=evaluation['signature'])):
+                P['params']=deepcopy(bundle['params'])
+                changed('Réglages appliqués. Relancer Entraînement pour créer un nouveau modèle.')
+                st.rerun()
+        st.caption('Le test final est réservé à la vérification du modèle ; ne pas l’utiliser pour choisir de nouveaux réglages.')
+        choice=st.radio('Résultats à afficher',['Validation de sélection','Test final indépendant'],horizontal=True)
         pred=frame(evaluation['test' if choice=='Test final indépendant' else 'cv'])
         proto=bundle['protocol']
         tables,totals,trajectory=score_tables(pred,proto['period'],proto['block'])
         st.dataframe(tables,hide_index=True)
-        st.caption('Biais = réel − prévu. SMAPE : contribution 0 lorsque réel et prévu valent 0. WAPE non défini si tous les réels valent 0. Les totaux partiels restent inclus et sont marqués dans le détail.')
+        st.caption('Biais = réel − prévu. MAPE et MdAPE : réels nuls exclus, score indéfini si tous sont nuls. SMAPE : contribution 0 lorsque réel et prévu valent 0. WAPE non défini si tous les réels valent 0. Les totaux partiels restent inclus et sont marqués dans le détail.')
         selected=st.selectbox('Simulation à tracer',pred.fold.unique())
         f=pred[pred.fold==selected]
-        st.plotly_chart(chart(f),use_container_width=True)
+        st.plotly_chart(chart(f,baseline='baseline',title='CA HT quotidien – simulation '+str(selected)),use_container_width=True)
         t=trajectory[trajectory.fold==selected]
-        st.plotly_chart(chart(t,real='real_cum',pred='pred_cum',title='Cumuls remis à zéro à chaque période'),use_container_width=True)
+        st.plotly_chart(chart(t,real='real_cum',pred='pred_cum',baseline='baseline_cum',title='Cumuls remis à zéro à chaque période'),use_container_width=True)
         st.dataframe(totals,hide_index=True)
         st.caption('Bande indicative calibrée sur les résidus de validation de sélection ; couverture mesurée séparément sur le test final : '+', '.join(f'{float(k):.0%} nominal → {v:.1%} observé' for k,v in bundle['coverage_holdout'].items()))
-        st.dataframe(pd.DataFrame(evaluation['trials']).sort_values('score'),hide_index=True)
-        st.download_button('Exporter les résultats de validation',excel_bytes({'Scores':tables,'Prévisions':pred,'Totaux':totals,'Cumuls':trajectory,'Recherche':pd.DataFrame(evaluation['trials'])}),'validation.xlsx')
+        trials=trials.assign(Métrique=proto['metric'],Unité=unit,Lecture=proto['objective'])
+        st.dataframe(trials,hide_index=True)
+        st.download_button('Exporter les résultats de validation',excel_bytes({'Scores':tables,'Prévisions':pred,'Totaux':totals,'Cumuls':trajectory,'Configurations':trials}),'validation.xlsx')
 
 
 def select_model():
@@ -453,10 +490,10 @@ def display_run(run):
     observed=df[df.real.notna()]
     b.metric('Réel disponible',f'{observed.real.sum():,.2f} €' if len(observed) else '—')
     c.metric('Écart sur jours comparables',f'{observed.ecart.sum():+,.2f} €' if len(observed) else '—')
-    st.plotly_chart(chart(df,lower='lower',upper='upper'),use_container_width=True)
+    st.plotly_chart(chart(df,lower='lower',upper='upper',band_label='Bande indicative '+run['band']),use_container_width=True)
     if run['band']!='Sans bande': st.caption('Bande empirique indicative quotidienne, sans garantie de couverture future ni de couverture du cumul.')
     period=st.selectbox('Cumuls affichés',['Mois','Semaine','Trimestre','Blocs de N jours'],key='period_'+run['id'])
-    block=st.number_input('Nombre de jours par bloc',min_value=1,value=7,key='block_'+run['id'])
+    block=st.number_input('Nombre de jours par bloc',min_value=1,value=7,key='block_'+run['id']) if period=='Blocs de N jours' else 7
     from modeling import period_keys
     cum=df.copy(); cum['period']=period_keys(cum.date,period,int(block))
     cum['pred_cum']=cum.groupby('period').pred.cumsum()
@@ -604,11 +641,11 @@ if not st.session_state.get('initialized'):
     st.session_state.initialized=True
 P=st.session_state.project
 st.sidebar.image(LOGO,width=90)
-st.sidebar.title('Precap')
+st.sidebar.title('Precap V2')
 admin=secret('ADMIN_CODE')
 audit.panel(admin if admin and str(admin)!=str(secret('APP_PASSWORD')) else None)
 st.sidebar.caption(P['name'])
-page=st.sidebar.radio('Parcours',['Données & comptes','Variables','Validation','Entraînement','Prévisions','Écarts & questionnaire','Projet & sauvegardes'])
+page=st.sidebar.radio('Parcours',['Données & comptes','Variables','Entraînement','Validation','Prévisions','Écarts & questionnaire','Projet & sauvegardes'])
 st.sidebar.caption(f"{len(P['daily'])} jours · {len(P['models'])} modèles · {len(P['runs'])} prévisions")
 if st.session_state.get('cloud_error'): st.sidebar.error(st.session_state.cloud_error)
 if st.session_state.get('dirty'): st.sidebar.warning('Modifications à sauvegarder : exporter le projet ou utiliser le stockage distant.')

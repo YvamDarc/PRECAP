@@ -150,7 +150,13 @@ def naive(train, dates):
 def metrics(real,pred):
     a,b = np.asarray(real,float),np.asarray(pred,float)
     e = a-b; den=np.abs(a)+np.abs(b)
-    return {'MAE':float(np.abs(e).mean()),'RMSE':float(np.sqrt(np.mean(e**2))), 'Biais réel−prévu':float(e.mean()),
+    nonzero = a != 0
+    ape = 100 * np.abs(e[nonzero] / a[nonzero])
+    return {'MAE':float(np.abs(e).mean()),'RMSE':float(np.sqrt(np.mean(e**2))),
+        'MAPE %':float(ape.mean()) if ape.size else None,
+        'MdAPE %':float(np.median(ape)) if ape.size else None,
+        'Observations MAPE/MdAPE':int(ape.size),'Observations totales':int(a.size),
+        'Biais réel−prévu':float(e.mean()),
         'SMAPE %':float(100*np.divide(2*np.abs(e),den,out=np.zeros_like(e),where=den>0).mean()),
         'WAPE %':float(100*np.abs(e).sum()/np.abs(a).sum()) if np.abs(a).sum()>0 else None}
 
@@ -234,18 +240,11 @@ def backtest(df,cfg,params,exog,protocol,progress=None):
 
 def objective(predictions,protocol):
     tables,_,_=score_tables(predictions,protocol['period'],protocol['block'])
-    return float(tables[(tables.Lecture==protocol['objective']) & (tables.Modèle=='XGBoost')][protocol['metric']].iloc[0])
-
-
-def candidates(base,budget):
-    rng=np.random.default_rng(42); out=[base.copy()]; seen={json.dumps(base,sort_keys=True)}
-    while len(out)<budget:
-        p={'n_estimators':int(rng.choice([100,200,350])), 'max_depth':int(rng.choice([2,3,4,6])),
-           'learning_rate':float(rng.choice([.025,.05,.1])), 'subsample':float(rng.choice([.8,1.])),
-           'colsample_bytree':float(rng.choice([.8,1.])), 'min_child_weight':int(rng.choice([1,3,6])), 'reg_lambda':float(rng.choice([1.,3.,8.]))}
-        key=json.dumps(p,sort_keys=True)
-        if key not in seen: out.append(p); seen.add(key)
-    return out
+    key = {'MAPE':'MAPE %','MdAPE':'MdAPE %','sMAPE':'SMAPE %'}.get(protocol['metric'],protocol['metric'])
+    value = tables[(tables.Lecture==protocol['objective']) & (tables.Modèle=='XGBoost')][key].iloc[0]
+    if pd.isna(value) or not np.isfinite(value):
+        raise ValueError(f'{protocol["metric"]} non calculable sur cette lecture. Choisir MAE, RMSE ou sMAPE.')
+    return float(value)
 
 
 def train_pipeline(df,cfg,exog,protocol,base,budget=1,progress=None,grid=None,validate_only=False):
@@ -256,12 +255,16 @@ def train_pipeline(df,cfg,exog,protocol,base,budget=1,progress=None,grid=None,va
     development=df.iloc[:len(df)-reserve-gap]
     best=None; trials=[]
     audit.trace('Réserve finale exclue',df,development)
-    for i,p in enumerate(grid or candidates(base,budget)):
+    if grid is None and budget != 1:
+        raise ValueError('La recherche aléatoire a été supprimée. Fournir des configurations explicites.')
+    configs = [base.copy()] if grid is None else list(grid)
+    if not configs: raise ValueError('Aucune configuration à tester.')
+    for i,p in enumerate(configs):
         pred=backtest(development,cfg,p,exog,protocol)
         value=objective(pred,protocol)
         trials.append({'essai':i+1,'score':value,**p})
         if best is None or value<best[0]: best=(value,p,pred)
-        if progress: progress((i+1)/(budget+1))
+        if progress: progress((i+1)/(len(configs)+1))
     _,params,cv=best
     test=evaluate_fold(df,(0,len(development),len(df)-reserve,len(df)),cfg,params,exog,'Test final')
     bands={str(level):float(np.quantile(np.abs(cv.real-cv.pred),level)) for level in [.8,.95]}

@@ -48,9 +48,9 @@ def export(j):
 
 def clear():
     st.session_state.pop('_journal',None)
+    st.session_state.pop('_admin_login_open',None)
     _current.set(None)
 
-@st.dialog('Administration')
 def login(code):
     with st.form('admin_login',clear_on_submit=True):
         password=st.text_input('Code administrateur',type='password')
@@ -61,6 +61,7 @@ def login(code):
         if not code or not hmac.compare_digest(str(code).encode(),password.encode()):
             st.session_state._retry=time.time()+3
             st.error('Accès refusé.');return
+        st.session_state.pop('_admin_login_open',None)
         st.session_state._journal=dict(key=sha256(str(code).encode()).hexdigest(),files={},events=[],size=0,ctx={},full=False,until=time.time()+3600)
         st.rerun()
 
@@ -92,7 +93,11 @@ def panel(code):
     _current.set(j)
     if not code:return
     if not j:
-        if st.sidebar.button('⚙ Admin',type='tertiary'): login(code)
+        if st.sidebar.button('⚙ Admin',type='tertiary'):
+            st.session_state['_admin_login_open']=not st.session_state.get('_admin_login_open',False)
+        if st.session_state.get('_admin_login_open'):
+            with st.sidebar:
+                login(code)
         return
     context()
     st.sidebar.caption('Contrôle actif · 1 h · session uniquement')

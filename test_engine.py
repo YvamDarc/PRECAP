@@ -131,3 +131,44 @@ def test_cloud_conflict_does_not_overwrite(monkeypatch):
     with pytest.raises(ValueError,match='autre session'):
         CloudStore('https://test.supabase.co','dummy','dossier').save(new_project(),2)
 
+
+
+def test_percentage_metrics_and_zero_policy():
+    from modeling import metrics, objective
+    m=metrics([0,100,-200],[50,110,-160])
+    assert m['MAPE %']==pytest.approx(15)
+    assert m['MdAPE %']==pytest.approx(15)
+    assert metrics([0,0],[0,10])['SMAPE %']==100
+    assert metrics([0,0],[0,10])['MAPE %'] is None
+    d=pd.DataFrame({'date':pd.date_range('2024-01-01',periods=2),'real':[0.,0.],'pred':[0.,10.],'baseline':[0.,0.],'fold':['1','1']})
+    protocol={'period':'Mois','block':7,'objective':'Journalier','metric':'MAPE'}
+    with pytest.raises(ValueError,match='non calculable'):
+        objective(d,protocol)
+    protocol['metric']='sMAPE'
+    assert objective(d,protocol)==100
+
+
+def test_explicit_curve_no_random_search_and_holdout():
+    params={**DEFAULT_PARAMS,'n_estimators':3}
+    protocol={'initial':40,'step':30,'horizon':10,'gap':0,'window':'Croissante','holdout':20,'period':'Blocs de N jours','block':5,'objective':'Total de période','metric':'MdAPE'}
+    with pytest.raises(ValueError,match='aléatoire'):
+        train_pipeline(dataset(),DEFAULT_FEATURES,[],protocol,params,3)
+    grid=[{**params,'n_estimators':n} for n in (3,5,7)]
+    bundle,cv,test,trials=train_pipeline(dataset(),DEFAULT_FEATURES,[],protocol,params,3,grid=grid,validate_only=True)
+    assert trials.n_estimators.tolist()==[3,5,7]
+    assert bundle['params']['n_estimators']==trials.sort_values('score',kind='stable').iloc[0].n_estimators
+    assert cv.date.max()<test.date.min()
+    assert 'model' not in bundle
+    _,cv2,_,trials2=train_pipeline(dataset(),DEFAULT_FEATURES,[],protocol,params,3,grid=grid,validate_only=True)
+    np.testing.assert_array_equal(cv.pred,cv2.pred)
+    pd.testing.assert_frame_equal(trials,trials2)
+
+
+def test_graph_legends_and_units():
+    from ui_helpers import chart, validation_chart
+    d=pd.DataFrame({'date':pd.date_range('2024-01-01',periods=2),'real':[100,200],'pred':[110,190],'baseline':[105,195],'lower':[90,170],'upper':[130,210]})
+    for fig in [chart(d,baseline='baseline',lower='lower',upper='upper'),chart(d,real='real',pred='absent'),validation_chart(pd.DataFrame({'n_estimators':[10,20],'score':[12,8]}),'n_estimators','sMAPE','Journalier')]:
+        assert fig.layout.showlegend
+        assert fig.layout.xaxis.title.text and fig.layout.yaxis.title.text
+        assert all(t.name for t in fig.data if t.showlegend is not False)
+    assert validation_chart(pd.DataFrame({'n_estimators':[10,20],'score':[12,8]}),'n_estimators','sMAPE','Journalier').layout.yaxis.title.text=='sMAPE (%)'
