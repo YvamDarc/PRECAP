@@ -16,7 +16,7 @@ def test_complete_demo_journey():
     at.sidebar.radio[0].set_value('Variables').run()
     assert not at.exception
     next(b for b in at.button if b.label=='Enregistrer les variables').click().run()
-    assert at.sidebar.radio[0].options.index('Entraînement') < at.sidebar.radio[0].options.index('Validation')
+    assert at.sidebar.radio[0].options.index('Validation') < at.sidebar.radio[0].options.index('Entraînement')
     at.sidebar.radio[0].set_value('Entraînement').run()
     next(n for n in at.number_input if n.label=='n_estimators').set_value(12)
     next(b for b in at.button if b.label=='Entraîner le modèle').click().run()
@@ -93,3 +93,57 @@ def test_validation_curve_explicit_only():
     assert ev['bundle']['params']['n_estimators'] in (2,4,6)
     next(b for b in at.button if b.label=='Appliquer ces réglages à Entraînement').click().run()
     assert at.session_state.project['params']==ev['bundle']['params']
+
+
+def test_forecast_uses_production_fit_after_validation():
+    import numpy as np
+    from data import frame
+    from modeling import fit_model, forecast
+
+    at=AppTest.from_file(str(ROOT/'app.py'),default_timeout=120).run()
+    def click(label):
+        next(b for b in at.button if b.label==label).click().run()
+        assert not at.error and not at.exception, [e.value for e in at.error]
+
+    next(r for r in at.radio if r.label=='Source').set_value('Démonstration').run()
+    click('Charger la démonstration')
+    nav=lambda page: at.sidebar.radio[0].set_value(page).run()
+    def validate(n):
+        nav('Validation')
+        next(w for w in at.number_input if w.label=='n_estimators').set_value(n)
+        click('Lancer la validation croisée')
+        click('Appliquer ces réglages à Entraînement')
+
+    validate(15)
+    project=at.session_state.project
+    assert not project['models']
+    assert 'model' not in project['evaluations']['pending']['bundle']
+    nav('Prévisions')
+    assert not any('Créer et conserver' in b.label for b in at.button)
+    nav('Entraînement')
+    click('Entraîner le modèle')
+    production_id=project['active_model']
+    model=project['models'][production_id]
+    assert model['params']['n_estimators']==15 and 'bands' in model
+    daily=frame(project['daily'])
+    assert len(model['history'])==len(daily)
+    assert model['train_end']==str(daily.date.max().date())
+    def predict():
+        nav('Prévisions')
+        click('Créer et conserver cette prévision')
+        run=project['runs'][-1]
+        assert run['model_id']==production_id and run['origin']==model['train_end']
+        return frame(run['inputs']),frame(run['predictions']).pred.to_numpy()
+
+    future,first=predict()
+    assert future.date.min()>daily.date.max()
+    ref=fit_model(daily,project['features'],model['params'],[])
+    np.testing.assert_allclose(first,forecast(ref,future),rtol=1e-8)
+    reserve=model['protocol']['holdout']
+    partial=fit_model(daily.iloc[:-reserve],project['features'],model['params'],[])
+    assert not np.allclose(first,forecast(partial,future))
+    validate(3)
+    assert project['params']['n_estimators']==3
+    assert project['active_model']==production_id
+    _,second=predict()
+    np.testing.assert_array_equal(first,second)

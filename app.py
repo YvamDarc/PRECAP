@@ -244,7 +244,10 @@ def train_page():
         audit.trace('Bornage de production',merged,df)
         bundle=fit_model(df,P['features'],params,[k for k in df if k not in ('date','y')],Progress(params['n_estimators']) if progress else None)
         if same:
-            bundle.update(deepcopy(ev['bundle']))
+            # La validation ne peut remplacer ni le modèle ajusté ni son historique.
+            for field in ('protocol','bands','coverage_holdout'):
+                if field in ev['bundle']:
+                    bundle[field]=deepcopy(ev['bundle'][field])
             P['evaluations'][bundle['id']]=deepcopy(ev)
         bundle.update(target_signature=target_signature(P),account_config=deepcopy(P['account_config']),
             source_snapshot=deepcopy(P['source']),training_data=records(df),base_id=signature(df),
@@ -645,7 +648,7 @@ st.sidebar.title('Precap V2')
 admin=secret('ADMIN_CODE')
 audit.panel(admin if admin and str(admin)!=str(secret('APP_PASSWORD')) else None)
 st.sidebar.caption(P['name'])
-page=st.sidebar.radio('Parcours',['Données & comptes','Variables','Entraînement','Validation','Prévisions','Écarts & questionnaire','Projet & sauvegardes'])
+page=st.sidebar.radio('Parcours',['Données & comptes','Variables','Validation','Entraînement','Prévisions','Écarts & questionnaire','Projet & sauvegardes'])
 st.sidebar.caption(f"{len(P['daily'])} jours · {len(P['models'])} modèles · {len(P['runs'])} prévisions")
 if st.session_state.get('cloud_error'): st.sidebar.error(st.session_state.cloud_error)
 if st.session_state.get('dirty'): st.sidebar.warning('Modifications à sauvegarder : exporter le projet ou utiliser le stockage distant.')
