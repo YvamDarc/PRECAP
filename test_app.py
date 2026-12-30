@@ -80,6 +80,9 @@ def test_validation_curve_explicit_only():
     next(r for r in at.radio if r.label=='Source').set_value('Démonstration').run()
     next(b for b in at.button if b.label=='Charger la démonstration').click().run()
     at.sidebar.radio[0].set_value('Validation').run()
+    reading=next(r for r in at.radio if r.label=='Quelle erreur minimiser ?')
+    assert reading.options==['Erreur journalière','Total de période','Cumul progressif']
+    reading.set_value('Total de période').run()
     next(s for s in at.selectbox if s.label=='Période des cumuls').set_value('Blocs de N jours').run()
     assert any(n.label=='N jours par bloc' for n in at.number_input)
     next(c for c in at.checkbox if 'influence' in c.label).check().run()
@@ -88,6 +91,11 @@ def test_validation_curve_explicit_only():
     next(b for b in at.button if b.label=='Lancer la validation croisée').click().run(timeout=120)
     assert not at.error and not at.exception, [x.value for x in at.error]
     ev=at.session_state.project['evaluations']['pending']
+    assert ev['bundle']['protocol']['objective']=='Total de période'
+    for mode in ('Validation de sélection','Test final indépendant'):
+        next(r for r in at.radio if r.label=='Résultats à afficher').set_value(mode).run()
+        assert any('Erreur absolue moyenne par jour' in m.label for m in at.metric)
+        assert any('Erreur absolue (€)' in d.value.columns for d in at.dataframe)
     assert [t['n_estimators'] for t in ev['trials']]==[2,4,6]
     assert at.session_state.project['params']['n_estimators']==180
     assert ev['bundle']['params']['n_estimators'] in (2,4,6)

@@ -7,7 +7,7 @@ import uuid
 import audit
 from pathlib import Path
 from pedagogy import explain,Progress
-from modeling import fit_model
+from modeling import fit_model, daily_errors
 LOGO=str(Path(__file__).with_name('precap.png'))
 import pandas as pd
 import numpy as np
@@ -285,12 +285,15 @@ def validation_page():
     if start<=end:
         st.caption(f'Réserve finale : {(pd.Timestamp(end)-pd.Timedelta(days=int(holdout)-1)).date():%d/%m/%Y} → {end:%d/%m/%Y}.')
     st.subheader('2. Mesure des erreurs')
-    a,b,c=st.columns(3)
+    readings=['Journalier','Total de période','Cumul progressif']
+    objective=st.radio('Quelle erreur minimiser ?',readings,index=readings.index(saved.get('objective','Journalier')),
+        format_func=lambda x:'Erreur journalière' if x=='Journalier' else x,horizontal=True)
+    st.caption('Les trois lectures restent disponibles. La période des cumuls ne modifie pas les erreurs journalières.')
+    c,a=st.columns(2)
     period=a.selectbox('Période des cumuls',['Mois','Semaine','Trimestre','Blocs de N jours'],index=['Mois','Semaine','Trimestre','Blocs de N jours'].index(saved.get('period','Mois')))
     block=int(saved.get('block',7))
     if period=='Blocs de N jours':
         block=a.number_input('N jours par bloc',min_value=1,value=block)
-    objective=b.selectbox('Optimiser quelle lecture ?',['Journalier','Total de période','Cumul progressif'],index=['Journalier','Total de période','Cumul progressif'].index(saved.get('objective','Journalier')))
     metric_options=['MAE','RMSE','MAPE','MdAPE','sMAPE']
     metric=c.selectbox('Critère à minimiser',metric_options,index=metric_options.index(saved.get('metric','MAE')),help='MAE et RMSE : euros. MAPE, MdAPE et sMAPE : pourcentage.')
     if metric in ('MAPE','MdAPE'):
@@ -367,18 +370,25 @@ def validation_page():
         pred=frame(evaluation['test' if choice=='Test final indépendant' else 'cv'])
         proto=bundle['protocol']
         tables,totals,trajectory=score_tables(pred,proto['period'],proto['block'])
+        errors=daily_errors(pred)
+        daily_score=tables.loc[(tables.Lecture=='Journalier') & (tables.Modèle=='XGBoost'),'MAE'].iloc[0]
+        st.metric('Erreur absolue moyenne par jour (MAE)',f'{daily_score:,.2f} €')
+        st.caption(f'{choice} · Chaque journée de chaque simulation compte séparément, même si les périodes se chevauchent.')
         st.dataframe(tables,hide_index=True)
         st.caption('Biais = réel − prévu. MAPE et MdAPE : réels nuls exclus, score indéfini si tous sont nuls. SMAPE : contribution 0 lorsque réel et prévu valent 0. WAPE non défini si tous les réels valent 0. Les totaux partiels restent inclus et sont marqués dans le détail.')
         selected=st.selectbox('Simulation à tracer',pred.fold.unique())
         f=pred[pred.fold==selected]
         st.plotly_chart(chart(f,baseline='baseline',title='CA HT quotidien – simulation '+str(selected)),use_container_width=True)
+        st.subheader('Erreurs journalières · simulation '+str(selected))
+        st.caption('Écart = réel − prévu. Un écart positif indique une sous-estimation. Le pourcentage reste vide si le réel vaut zéro.')
+        st.dataframe(errors.loc[errors['Simulation']==selected].drop(columns='Simulation'),hide_index=True)
         t=trajectory[trajectory.fold==selected]
         st.plotly_chart(chart(t,real='real_cum',pred='pred_cum',baseline='baseline_cum',title='Cumuls remis à zéro à chaque période'),use_container_width=True)
         st.dataframe(totals,hide_index=True)
         st.caption('Bande indicative calibrée sur les résidus de validation de sélection ; couverture mesurée séparément sur le test final : '+', '.join(f'{float(k):.0%} nominal → {v:.1%} observé' for k,v in bundle['coverage_holdout'].items()))
         trials=trials.assign(Métrique=proto['metric'],Unité=unit,Lecture=proto['objective'])
         st.dataframe(trials,hide_index=True)
-        st.download_button('Exporter les résultats de validation',excel_bytes({'Scores':tables,'Prévisions':pred,'Totaux':totals,'Cumuls':trajectory,'Configurations':trials}),'validation.xlsx')
+        st.download_button('Exporter les résultats de validation',excel_bytes({'Scores':tables,'Prévisions':pred,'Erreurs journalières':errors,'Totaux':totals,'Cumuls':trajectory,'Configurations':trials}),'validation.xlsx')
 
 
 def select_model():

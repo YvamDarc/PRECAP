@@ -277,3 +277,14 @@ def train_pipeline(df,cfg,exog,protocol,base,budget=1,progress=None,grid=None,va
     if progress: progress(1.)
     return production,cv,test,pd.DataFrame(trials)
 
+
+def daily_errors(predictions):
+    """Une ligne par simulation et par date, sans compensation entre jours."""
+    d = predictions
+    gap = d.real - d.pred
+    return pd.DataFrame({
+        'Simulation': d.fold, 'Date': d.date, 'CA réel (€)': d.real,
+        'CA prévu (€)': d.pred, 'Écart (€)': gap,
+        'Erreur absolue (€)': gap.abs(),
+        'Erreur absolue (%)': 100 * gap.abs() / d.real.abs().replace(0, np.nan),
+    })

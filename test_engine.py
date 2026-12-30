@@ -172,3 +172,12 @@ def test_graph_legends_and_units():
         assert fig.layout.xaxis.title.text and fig.layout.yaxis.title.text
         assert all(t.name for t in fig.data if t.showlegend is not False)
     assert validation_chart(pd.DataFrame({'n_estimators':[10,20],'score':[12,8]}),'n_estimators','sMAPE','Journalier').layout.yaxis.title.text=='sMAPE (%)'
+
+def test_daily_errors_keep_overlaps_and_zeros():
+    from modeling import daily_errors
+    d=pd.DataFrame(dict(fold=['1','1','2'],date=pd.to_datetime(['2026-01-01','2026-01-02','2026-01-02']),
+                        real=[0,-100,-100],pred=[50,-120,-80]))
+    e=daily_errors(d)
+    assert e['Écart (€)'].tolist()==[-50,20,-20]
+    assert e['Erreur absolue (€)'].mean()==30
+    np.testing.assert_allclose(e['Erreur absolue (%)'],[np.nan,20,20])
